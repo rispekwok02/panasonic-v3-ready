@@ -1,28 +1,7 @@
 <?php
-/**
- * PANASONIC / TRANSFER ANALYTICS
- * Halaman khusus area TRANSFER.
- * Main chart = hourly TRANSFER activity trend for the current day.
- * TRANSFER data is served through the embedded API and api/config.php.
- * File ini mandiri: page dan endpoint API dalam satu PHP.
- */
 declare(strict_types=1);
-// Embedded API: GET for dashboard reads, POST action=ingest for C# Excel writes
 if (isset($_GET['transfer_api']) && $_GET['transfer_api'] === '1') {
 
-/**
- * TRANSFER Analytics read/write endpoint.
- * Uses api/config.php but reads from the dedicated transfer_transactions table to avoid changing legacy dashboard tables.
- * PHP 7.4+, PDO MySQL.
- *
- * Actions:
- *   summary   -> authenticated connection test and transaction counters
- *   live      -> all TRANSFER transactions on a selected day, up to 5000
- *   materials -> distinct material names, scroll/search on frontend
- *   range     -> filtered records for graph, up to 10000
- *   history   -> paginated raw transactions and total matching count
- *   ingest    -> POST batch from C# Excel; requires X-API-Key and stable source_id
- */
 
 
 header('Content-Type: application/json; charset=utf-8');
@@ -92,8 +71,6 @@ function addFilter(string &$where, array &$params, string $item, string $q): voi
     }
 }
 
-// Cari file konfigurasi pada lokasi API maupun root folder TRANSFER.
-// Prioritas: api/config.php, lalu config.php di folder yang sama dengan transfer.php.
 $configCandidates = [
     __DIR__ . '/api/config.php',
     __DIR__ . '/config.php',
@@ -142,9 +119,7 @@ $action = inputText('action', 30);
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $ingestRecords = null;
 
-// Endpoint tulis hanya menerima TRANSFER dan wajib memakai API key.
-// Existing dashboard GET endpoints remain unchanged.
-if ($action === 'ingest') {
+if ($action === 'ingest' || $action === 'stock') {
     if ($method !== 'POST') {
         header('Allow: POST');
         reply(405, ['success'=>false,'message'=>'The ingest endpoint only accepts POST.']);
@@ -168,6 +143,7 @@ if ($action === 'ingest') {
         reply(422, ['success'=>false,'message'=>'The number of records in the batch is invalid.','max_batch_size'=>$maxBatch]);
     }
 
+    $records = array_values($records);
     $ingestRecords = [];
     $batchSourceIds = [];
     foreach ($records as $index => $record) {
@@ -195,7 +171,7 @@ if ($action === 'ingest') {
         }
 
         $itemType = trim((string)($record['item_type'] ?? ''));
-        if ($itemType === '' || strlen($itemType) > 160) {
+        if ($itemType === '' || !preg_match('/^.{1,160}$/usD',$itemType)) {
             reply(422, ['success'=>false,'message'=>'item_type is required and must be at most 160 characters at record index '.$index.'.']);
         }
         if (!array_key_exists('quantity', $record) || !is_numeric($record['quantity'])) {
@@ -231,7 +207,7 @@ if ($action === 'ingest') {
     reply(405, ['success'=>false,'message'=>'Only GET is supported for dashboard reads.']);
 }
 
-if (!in_array($action, ['summary','live','materials','range','history','ingest'], true)) {
+if (!in_array($action, ['summary','live','materials','range','history','ingest','stock'], true)) {
     reply(404, ['success'=>false,'message'=>'Action not available.']);
 }
 
@@ -252,7 +228,6 @@ try {
     );
     $db->exec("SET time_zone = '+07:00'");
 
-    // Tabel khusus TRANSFER. Tidak mengubah atau menghapus tabel area lain.
     $db->exec("CREATE TABLE IF NOT EXISTS transfer_transactions (
         id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
         source_id VARCHAR(128) NOT NULL,
@@ -274,8 +249,6 @@ try {
         KEY idx_transfer_status (status)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-    // Ringkasan API untuk tombol TEST API di aplikasi C#.
-    // Wajib memakai X-API-Key yang sama dengan api/config.php.
     if ($action === 'summary') {
         if ($method !== 'GET') {
             header('Allow: GET');
@@ -291,19 +264,19 @@ try {
         $startToday = $today . ' 00:00:00';
         $startTomorrow = (new DateTimeImmutable($today, $tz))->modify('+1 day')->format('Y-m-d H:i:s');
 
-        $total = (int)$db->query("SELECT COUNT(*) FROM transfer_transactions WHERE area_code='TRANSFER'")->fetchColumn();
+        $total = (int)$db->query("SELECT COUNT(*) FROM transfer_transactions WHERE status <> 'WIP_UNDONE' AND area_code='TRANSFER'")->fetchColumn();
         $todayStmt = $db->prepare("SELECT COUNT(*) AS transactions_today,
                                           COALESCE(SUM(quantity),0) AS quantity_today
                                    FROM transfer_transactions
-                                   WHERE area_code='TRANSFER' AND recorded_at >= ? AND recorded_at < ?");
+                                   WHERE status <> 'WIP_UNDONE' AND area_code='TRANSFER' AND recorded_at >= ? AND recorded_at < ?");
         $todayStmt->execute([$startToday, $startTomorrow]);
         $todayStats = $todayStmt->fetch(PDO::FETCH_ASSOC) ?: ['transactions_today'=>0,'quantity_today'=>0];
 
         $latest = $db->query("SELECT id, recorded_at, item_type, quantity, unit, pic, status
                               FROM transfer_transactions
-                              WHERE area_code='TRANSFER'
+                              WHERE status <> 'WIP_UNDONE' AND area_code='TRANSFER'
                               ORDER BY recorded_at DESC, id DESC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-        $products = (int)$db->query("SELECT COUNT(DISTINCT item_type) FROM transfer_transactions WHERE area_code='TRANSFER'")->fetchColumn();
+        $products = (int)$db->query("SELECT COUNT(DISTINCT item_type) FROM transfer_transactions WHERE status <> 'WIP_UNDONE' AND area_code='TRANSFER'")->fetchColumn();
 
         reply(200, [
             'success'=>true,
@@ -319,8 +292,103 @@ try {
         ]);
     }
 
+    if ($action === 'stock') {
+        define('WIP_CATALOG_ONLY', true);
+        require_once __DIR__ . '/api/ingest_wip.php';
+        $wipHost = (string)cfg('db_host','127.0.0.1');
+        if ($database !== (string)cfg('db_name') || $port !== (string)cfg('db_port',3306) ||
+            ($host !== $wipHost && array_diff([$host,$wipHost],['localhost','127.0.0.1']))) {
+            reply(503, ['success'=>false,'message'=>'Samakan host, port dan database Transfer dengan WIP.']);
+        }
+        WipCatalog::schema($db);
+        $lock = $db->prepare("SELECT t.id, t.produk, t.qty, t.status FROM wip_rfid_events r
+             JOIN wip_transaksi t ON t.id=r.transaksi_id
+             WHERE r.event_uid=? AND r.kind='REGISTER' AND r.epc=? AND t.pic='RFID WIP' FOR UPDATE");
+        $seen = $db->prepare('SELECT transfer_uid, undo_uid, register_uid, epc, qty FROM wip_transfer_log
+             WHERE transfer_uid=? OR undo_uid=? FOR UPDATE');
+        $active = $db->prepare('SELECT transfer_uid FROM wip_transfer_log WHERE active_id=? FOR UPDATE');
+        $move = $db->prepare('INSERT INTO wip_transfer_log
+            (transfer_uid, register_uid, transaksi_id, active_id, epc, produk, qty, moved_at) VALUES (?,?,?,?,?,?,?,?)');
+        $undo = $db->prepare('UPDATE wip_transfer_log SET undo_uid=?, undone_at=?, active_id=NULL
+            WHERE transfer_uid=? AND active_id=? AND register_uid=? AND undo_uid IS NULL');
+        $save = $db->prepare("INSERT INTO transfer_transactions
+            (source_id,area_code,recorded_at,item_type,quantity,unit,pic,status,source_name)
+            VALUES (?,'TRANSFER',?,?,?,'PCS','RFID GATE','Completed','PANASONIC_TRANSFER_RFID')
+            ON DUPLICATE KEY UPDATE id=id");
+        $verify = $db->prepare('SELECT quantity, source_name FROM transfer_transactions WHERE source_id=? FOR UPDATE');
+        $cancel = $db->prepare("UPDATE transfer_transactions SET status='WIP_UNDONE'
+            WHERE source_id IN (?,?) AND source_name='PANASONIC_TRANSFER_RFID'");
+        $handled = [];
+        $rejected = [];
+        foreach ($ingestRecords as $index=>$record) {
+            $rawRow = $records[$index];
+            $uid = strtolower($record[':source_id']);
+            $rid = strtolower(trim((string)($rawRow['register_id'] ?? '')));
+            $kind = (string)($rawRow['kind'] ?? '');
+            $target = strtolower(trim((string)($rawRow['target_id'] ?? '')));
+            $epc = strtoupper(trim((string)($rawRow['epc'] ?? '')));
+            $when = $record[':recorded_at'];
+            $pcs = (int)$record[':quantity'];
+            try {
+                if (!preg_match('/^[a-f0-9]{32}$/D',$uid) || !preg_match('/^[a-f0-9]{32}$/D',$rid)
+                    || $epc === '' || strlen($epc)>64 || $uid===$rid ||
+                    !in_array($kind,['TRANSFER','UNDO_TRANSFER'],true) ||
+                    ($kind==='UNDO_TRANSFER' && (!preg_match('/^[a-f0-9]{32}$/D',$target) || $target===$uid)) ||
+                    $record[':unit']!=='PCS' || $pcs<1 || (float)$rawRow['quantity']!== (float)$pcs) {
+                    throw new DomainException('Periksa EPC, ID masuk, jenis transaksi dan PCS di events.csv.');
+                }
+                $db->beginTransaction();
+                $lock->execute([$rid,$epc]);
+                $entry = $lock->fetch();
+                $lock->closeCursor();
+                $seen->execute([$uid,$uid]);
+                $prior = $seen->fetch();
+                $seen->closeCursor();
+                if ($prior) {
+                    if ($prior['register_uid']!==$rid || $prior['epc']!==$epc || (int)$prior['qty']!==$pcs ||
+                        ($kind==='TRANSFER' ? $prior['transfer_uid']!==$uid :
+                            ($prior['undo_uid']!==$uid || $prior['transfer_uid']!==$target))) {
+                        throw new DomainException('ID sudah digunakan oleh transaksi lain.');
+                    }
+                    $db->commit();
+                    $handled[]=$uid;
+                    continue;
+                }
+                if (!$entry) throw new DomainException('REGISTER belum ada atau dibatalkan. Periksa sinkronisasi WIP.');
+                if ($pcs!==(int)$entry['qty']) throw new DomainException('PCS berbeda dari transaksi masuk WIP.');
+                $id = (int)$entry['id'];
+                if ($kind==='TRANSFER') {
+                    if ($entry['status']!=='SIAP TRANSFER') throw new DomainException('Status WIP tidak siap transfer.');
+                    $active->execute([$id]);
+                    $inUse = $active->fetchColumn();
+                    $active->closeCursor();
+                    if ($inUse!==false) throw new DomainException('Box sudah keluar. Stok tidak dikurangi lagi.');
+                    $move->execute([$uid,$rid,$id,$id,$epc,$entry['produk'],$pcs,$when]);
+                    $save->execute([$uid,$when,$entry['produk'],$pcs]);
+                    $verify->execute([$uid]);
+                    $matched = $verify->fetch();
+                    $verify->closeCursor();
+                    if (!$matched || (float)$matched['quantity']!==(float)$pcs ||
+                        $matched['source_name']!=='PANASONIC_TRANSFER_RFID') {
+                        throw new DomainException('ID bertabrakan dengan data Transfer yang berbeda.');
+                    }
+                } else {
+                    $undo->execute([$uid,$when,$target,$id,$rid]);
+                    if ($undo->rowCount()!==1) throw new DomainException('Transfer tujuan belum ada atau sudah dibatalkan.');
+                    $cancel->execute([$target,$uid]);
+                }
+                $db->commit();
+                $handled[]=$uid;
+            } catch (Throwable $e) {
+                if ($db->inTransaction()) $db->rollBack();
+                if (!($e instanceof DomainException)) error_log('TRANSFER stock: '.$e->getMessage());
+                $rejected[]=['id'=>$uid,'reason'=>$e instanceof DomainException ? $e->getMessage() : 'Gagal menyimpan stok. Cek log PHP.'];
+            }
+        }
+        reply(200,['success'=>true,'handled'=>$handled,'rejected_details'=>$rejected]);
+    }
+
     if ($action === 'ingest') {
-        // Duplicate source_id is deliberately a no-op: retries never overwrite existing rows.
         $db->beginTransaction();
         $stmt = $db->prepare("INSERT INTO transfer_transactions
             (source_id, area_code, recorded_at, item_type, quantity, unit, pic, status, source_name)
@@ -350,7 +418,7 @@ try {
     if ($action === 'materials') {
         $items = $db->query(
             "SELECT DISTINCT item_type FROM transfer_transactions
-             WHERE area_code = 'TRANSFER' AND item_type <> ''
+             WHERE status <> 'WIP_UNDONE' AND area_code = 'TRANSFER' AND item_type <> ''
              ORDER BY item_type ASC LIMIT 5000"
         )->fetchAll(PDO::FETCH_COLUMN);
         reply(200, ['success'=>true,'items'=>$items]);
@@ -366,11 +434,10 @@ try {
             ':start'=>$start->format('Y-m-d H:i:s'),
             ':end'=>$end->format('Y-m-d H:i:s'),
         ];
-        // Bounded query: no unlimited transfer on large production days.
         $records = rows($db,
             'SELECT id, source_id, recorded_at, item_type, quantity, unit, pic, status, source_name
              FROM transfer_transactions
-             WHERE area_code=:area AND recorded_at>=:start AND recorded_at<:end
+             WHERE status<>\'WIP_UNDONE\' AND area_code=:area AND recorded_at>=:start AND recorded_at<:end
              ORDER BY recorded_at DESC, id DESC LIMIT 5000',
             $params
         );
@@ -400,7 +467,7 @@ try {
         ':start'=>$start->format('Y-m-d H:i:s'),
         ':end'=>$end->modify('+1 day')->format('Y-m-d H:i:s'),
     ];
-    $where = 'area_code=:area AND recorded_at>=:start AND recorded_at<:end';
+    $where = 'status<>\'WIP_UNDONE\' AND area_code=:area AND recorded_at>=:start AND recorded_at<:end';
     $item = inputText('item',160);
     $q = $action === 'history' ? inputText('q',160) : '';
     addFilter($where,$params,$item,$q);
@@ -1406,10 +1473,6 @@ select {
     }
 }
 
-/* ============================================================
-   PANASONIC NAVBAR — satu sumber CSS, tanpa saling override.
-   Logo dan susunan mengikuti dashboard index.php.
-   ============================================================ */
 html { overflow-x: hidden; }
 .topbar {
     display: flex;
@@ -1538,10 +1601,6 @@ html { overflow-x: hidden; }
     .clock-time { font-size: 13px; }
 }
 
-/* ============================================================
-   PANASONIC NAVBAR + COMPACT PAGE HEADER
-   Diseragamkan dengan INDEX, UREA, SUMMARY, COMPRESSION, dan WIP.
-   ============================================================ */
 .topbar.panasonic-nav {
   position:relative !important; top:auto !important; isolation:isolate !important;
   width:100% !important; min-height:58px !important; height:auto !important;
@@ -1591,7 +1650,6 @@ html { overflow-x: hidden; }
  .transfer-back-row { margin-bottom:12px !important; }
 }
 
-/* ===== SAMAKAN DENGAN WIP: font, background, panel, tombol, banner foto ===== */
 :root { --radius: 16px; --shadow: 0 6px 22px rgba(13,58,102,.055); }
 
 html, body, button, input, select, textarea, table {
@@ -1602,7 +1660,6 @@ body {
   background: linear-gradient(135deg, #fff 0%, #f5faff 54%, #eaf4ff 100%) !important;
 }
 
-/* Banner biru + foto Transfer.jpeg di sisi kanan */
 .hero { overflow: hidden !important; }
 .hero::after {
   content: '' !important;
@@ -1621,13 +1678,11 @@ body {
   background-repeat: no-repeat !important;
 }
 
-/* Panel */
 .section, .stat { border-radius: 16px; border-color: #dce8f4; box-shadow: var(--shadow); }
 .section-head { padding: 16px 22px 12px; border-bottom: 1px solid #edf3f9; }
 .section-kicker { letter-spacing: .12em; }
 .section-title { color: #173957; font-weight: 700; }
 
-/* Tombol */
 .btn {
   min-height: 42px; border-radius: 10px; border-color: #d5e5f4;
   color: #15528b; font-size: 13px; font-weight: 700; box-shadow: none;
@@ -1642,7 +1697,6 @@ body {
 .live-pill { background: #eef5fb; color: #315b7e; }
 .live-pill:before { background: #1684d0; box-shadow: 0 0 0 4px #1684d020; }
 
-/* Filters / History tampil seperti menu navigasi WIP */
 .action-strip { gap: 6px; padding: 6px; }
 .action-strip .btn {
   min-height: 40px; padding: 9px 14px; border-radius: 9px;
@@ -1657,7 +1711,6 @@ body {
   box-shadow: 0 6px 16px rgba(0,86,166,.18);
 }
 
-/* Input & tabel */
 .field input, .field select, .history-date-toolbar input[type="date"] {
   min-height: 42px; background: #fff; border: 1px solid #d7e3ef; border-radius: 10px; font-size: 12px;
 }
@@ -1672,10 +1725,6 @@ body {
 }
 
 
-/* ============================================================
-   TRANSFER PAGE — MATCH UREA VISUAL SYSTEM
-   Visual-only overrides. TRANSFER API and chart logic stay intact.
-   ============================================================ */
 :root {
     --blue: #0041c0;
     --blue-dark: #073b75;
@@ -1975,7 +2024,6 @@ body:before { display: none !important; }
 
 
 
-/* TRANSFER LIVE CHART: samakan komponen grafik dan ringkasan dengan UREA. */
 #live-tooltip {
     pointer-events:none;
     white-space:normal;
@@ -2553,11 +2601,6 @@ body:before { display: none !important; }
             }));
         }
     }
-    // ================================================================
-    // TRANSFER LIVE CHART — same visualisation and interaction as UREA:
-    // stacked hourly columns per material, shared hover tooltip, interactive
-    // material legend, automatic scale, and per-shift summary.
-    // ================================================================
     const SHIFTS = [
         {name:'Shift 1', from:'06:55', to:'16:00'},
         {name:'Shift 2', from:'16:00', to:'23:30'},
@@ -3125,7 +3168,6 @@ body:before { display: none !important; }
             if (!daily.has(day)) return;
             const item = clean(row.item_type || 'Tanpa nama').trim() || 'Tanpa nama';
             const unit = clean(row.unit || 'unit').trim() || 'unit';
-            // Keep different units separate to avoid adding incomparable quantities.
             const key = `${item}||${unit}`;
             if (!materialTotals.has(key)) materialTotals.set(key,{key,name:item,unit,total:0});
             const material = materialTotals.get(key);
