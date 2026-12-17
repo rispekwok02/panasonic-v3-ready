@@ -5,31 +5,41 @@
  * PHP 7.4+ / MySQL
  */
 
+// API dan halaman WIP memakai katalog serta koneksi yang sama.
+define('WIP_CATALOG_ONLY', true);
+require_once __DIR__ . '/api/ingest_wip.php';
 date_default_timezone_set('Asia/Jakarta');
+$wipSource = WipCatalog::SOURCE;
+$movementSource = WipCatalog::movements();
 
-// Ambil master produk langsung dari compression_database.php tanpa merender halamannya.
-if (!defined('COMPRESSION_MASTER_LIBRARY_ONLY')) {
-    define('COMPRESSION_MASTER_LIBRARY_ONLY', true);
+function wipStockKey($name)
+{
+    $clean = trim((string) preg_replace('/[\s\p{Z}]+/u', ' ', (string) $name));
+    return function_exists('mb_strtoupper') ? mb_strtoupper($clean, 'UTF-8') : strtoupper($clean);
 }
-require_once __DIR__ . DIRECTORY_SEPARATOR . 'compression_database.php';
 
-// Database
-$DB_HOST = '127.0.0.1';
-$DB_NAME = 'panasonic_dashboard';
-$DB_USER = 'root';
-$DB_PASS = '';
+function wipStockRows(array $catalog, array $totals)
+{
+    $rows = [];
+    foreach ($catalog as $name) {
+        $rows[wipStockKey($name)] = ['produk' => $name, 'qty' => 0];
+    }
+    foreach ($totals as $item) {
+        $name = (string) $item['produk'];
+        $key = wipStockKey($name);
+        if (!isset($rows[$key])) {
+            $rows[$key] = ['produk' => $key === '' ? '(Unnamed product)' : $name, 'qty' => 0];
+        }
+        $rows[$key]['qty'] += (int) $item['qty'];
+    }
+    return array_values($rows);
+}
 
 // ---- Live JSON endpoint: wip.php?api=live ----
 if (isset($_GET['api']) && $_GET['api'] === 'live') {
 header('Content-Type: application/json; charset=UTF-8');
 header('Cache-Control: no-store, no-cache, must-revalidate');
 header('X-Content-Type-Options: nosniff');
-
-// Database (samakan dengan wip.php)
-$DB_HOST = '127.0.0.1';
-$DB_NAME = 'panasonic_dashboard';
-$DB_USER = 'root';
-$DB_PASS = '';
 
 function wipLiveOut(array $data, $code = 200)
 {
@@ -79,16 +89,11 @@ if ($q !== '') {
 }
 
 try {
-    $pdo = new PDO(
-        "mysql:host=$DB_HOST;dbname=$DB_NAME;charset=utf8mb4",
-        $DB_USER,
-        $DB_PASS,
-        [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES => false,
-        ]
-    );
+    $pdo = db_or_throw();
+    $pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
+    WipCatalog::schema($pdo);
+    $activeNames = WipCatalog::active($pdo);
+    if ($product !== '') $extraArgs[0] = WipCatalog::resolve($pdo, $product);
 
     $run = function ($sql, array $args) use ($pdo) {
         $st = $pdo->prepare($sql);
@@ -100,10 +105,10 @@ try {
         return (new DateTimeImmutable($ymd))->modify('+1 day')->format('Y-m-d 00:00:00');
     };
 
-    $hourly = function ($ymd) use ($run, $extraSql, $extraArgs, $nextDay, $today) {
+    $hourly = function ($ymd) use ($run, $extraSql, $extraArgs, $nextDay, $today, $wipSource) {
         $rows = $run(
             "SELECT HOUR(detected_at) AS h, produk, SUM(qty) AS qty, COUNT(*) AS tx
-             FROM wip_transaksi
+             FROM $wipSource
              WHERE detected_at >= ? AND detected_at < ?" . $extraSql . "
              GROUP BY HOUR(detected_at), produk
              ORDER BY HOUR(detected_at), produk",
@@ -137,7 +142,7 @@ try {
     $dashboardPoints = $hourly($date);
 
     $dArgs = array_merge([$date . ' 00:00:00', $nextDay($date)], $extraArgs);
-    $dBase = "FROM wip_transaksi WHERE detected_at >= ? AND detected_at < ?" . $extraSql;
+    $dBase = "FROM $wipSource WHERE detected_at >= ? AND detected_at < ?" . $extraSql;
 
     $kpi = $run(
         "SELECT COALESCE(SUM(qty),0) AS qty,
@@ -148,7 +153,10 @@ try {
     )->fetch();
 
     $products = [];
-    foreach ($run("SELECT produk, SUM(qty) AS qty $dBase GROUP BY produk", $dArgs)->fetchAll() as $r) {
+    $stockTotals = WipCatalog::stock($pdo);
+    $kpi['ready_qty'] = array_sum(array_column($stockTotals, 'qty'));
+    $stockRows = wipStockRows($activeNames, $stockTotals);
+    foreach ($stockTotals as $r) {
         $products[$r['produk']] = (int) $r['qty'];
     }
 
@@ -160,7 +168,7 @@ try {
         $historyMode = 'day';
         $rows = $run(
             "SELECT DATE(detected_at) AS d, produk, SUM(qty) AS qty, COUNT(*) AS tx
-             FROM wip_transaksi
+             FROM $wipSource
              WHERE detected_at >= ? AND detected_at < ?" . $extraSql . "
              GROUP BY DATE(detected_at), produk
              ORDER BY DATE(detected_at), produk",
@@ -199,7 +207,7 @@ try {
         "SELECT COALESCE(SUM(qty),0) AS qty,
                 COUNT(*) AS transactions,
                 COUNT(DISTINCT produk) AS products
-         FROM wip_transaksi
+         FROM $wipSource
          WHERE detected_at >= ? AND detected_at < ?" . $extraSql,
         array_merge([$from . ' 00:00:00', $nextDay($to)], $extraArgs)
     )->fetch();
@@ -248,8 +256,16 @@ try {
         // Tabel planning belum ada: JS memakai default 3000 / 6000.
     }
 
+    $recentMovements = null;
+    if (($_GET['movements'] ?? '') === '1') {
+        $recentMovements = $run("SELECT id,produk,qty,pic,status,sumber,detected_at,movement
+            FROM $movementSource WHERE detected_at >= ? AND detected_at < ? $extraSql
+            ORDER BY detected_at DESC, id DESC, movement DESC LIMIT 500",
+            array_merge([$from.' 00:00:00', $nextDay($to)], $extraArgs))->fetchAll();
+    }
     wipLiveOut([
         'ok' => true,
+        'movements' => $recentMovements,
         'server_time' => date('H:i:s'),
         'date' => $date,
         'from' => $from,
@@ -262,6 +278,9 @@ try {
             'ready_qty' => (int) $kpi['ready_qty'],
         ],
         'products' => $products,
+        'stock_rows' => $stockRows,
+        'active_products' => $activeNames,
+        'selected_product' => $product === '' ? '' : $extraArgs[0],
         'planning' => $planning,
         'history' => [
             'mode' => $historyMode,
@@ -347,13 +366,8 @@ function wipPlanningLabel($quantity, $minimum, $maximum)
     return 'TARGET REACHED';
 }
 
-// Product catalog selalu mengikuti master Compression Database.
-$products = array_map(
-    static function (array $item): string {
-        return (string) $item['name'];
-    },
-    compressionProducts()
-);
+$products = [];
+$historyProducts = [];
 
 // Request filters
 $date = isset($_GET['date']) ? (string) $_GET['date'] : date('Y-m-d');
@@ -362,10 +376,6 @@ if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
 }
 
 $product = isset($_GET['product']) ? trim((string) $_GET['product']) : '';
-if ($product !== '' && !in_array($product, $products, true)) {
-    $product = '';
-}
-
 $q = isset($_GET['q']) ? substr(trim((string) $_GET['q']), 0, 120) : '';
 
 // Rentang tanggal History terpisah dari filter Dashboard.
@@ -417,69 +427,20 @@ $planningTableReady = false;
 $planningMessage = isset($_GET['planning_saved']) ? 'Production Planning settings saved successfully.' : '';
 $planningError = '';
 $planningConfig = [];
-foreach ($products as $planningProduk) {
-    $planningConfig[$planningProduk] = ['minimum' => 3000, 'high' => 6000];
-}
-
-// Render the complete fixed product catalog even when MySQL is offline.
-// Product quantities are updated from transactions only after a successful query.
-$productTotals = array_fill_keys($products, 0);
-$tops = [];
-foreach ($products as $name) {
-    $tops[] = ['produk' => $name, 'qty' => 0];
-}
+$productTotals = [];
 
 try {
-    // Database connection
-    $pdo = new PDO(
-        "mysql:host=$DB_HOST;dbname=$DB_NAME;charset=utf8mb4",
-        $DB_USER,
-        $DB_PASS,
-        [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES => false,
-        ]
-    );
-
-    // Keep the original schema unchanged.
-    $pdo->exec("
-        CREATE TABLE IF NOT EXISTS wip_transaksi (
-            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            produk VARCHAR(120) NOT NULL,
-            qty INT UNSIGNED NOT NULL,
-            pic VARCHAR(120) NOT NULL,
-            shift TINYINT UNSIGNED NOT NULL DEFAULT 1,
-            status VARCHAR(30) NOT NULL DEFAULT 'SIAP TRANSFER',
-            sumber VARCHAR(80) NOT NULL DEFAULT 'INPUT MANUAL',
-            detected_at DATETIME NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            KEY idx_time (detected_at),
-            KEY idx_product (produk),
-            KEY idx_pic (pic)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    ");
-
-    $pdo->exec("
-        CREATE TABLE IF NOT EXISTS wip_production_planning (
-            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-            produk VARCHAR(120) NOT NULL,
-            minimum_qty INT UNSIGNED NOT NULL DEFAULT 3000,
-            high_qty INT UNSIGNED NOT NULL DEFAULT 6000,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            UNIQUE KEY uq_wip_planning_produk (produk)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    ");
-
-    $planningInsert = $pdo->prepare("
-        INSERT INTO wip_production_planning (produk, minimum_qty, high_qty)
-        VALUES (?, 3000, 6000)
-        ON DUPLICATE KEY UPDATE produk = VALUES(produk)
-    ");
+    $pdo = db_or_throw();
+    $pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
+    WipCatalog::schema($pdo);
+    $products = WipCatalog::active($pdo);
+    if ($product !== '') $product = WipCatalog::resolve($pdo, $product);
+    $historyProducts = array_values(array_unique(array_merge($products,
+        $pdo->query("SELECT DISTINCT produk FROM $wipSource ORDER BY produk")->fetchAll(PDO::FETCH_COLUMN))));
+    if ($product !== '' && !in_array($product, $historyProducts, true)) $historyProducts[] = $product;
+    $tops = wipStockRows($products, []);
     foreach ($products as $planningProduk) {
-        $planningInsert->execute([$planningProduk]);
+        $planningConfig[$planningProduk] = ['minimum' => 3000, 'high' => 6000];
     }
 
     $planningStmt = $pdo->query("
@@ -593,7 +554,8 @@ try {
             if (!$id) {
                 throw new RuntimeException('Invalid ID.');
             }
-            $st = $pdo->prepare('DELETE FROM wip_transaksi WHERE id=?');
+            $st = $pdo->prepare("DELETE FROM wip_transaksi WHERE id=? AND pic<>'RFID WIP'
+                AND NOT EXISTS (SELECT 1 FROM wip_transfer_log x WHERE x.transaksi_id=wip_transaksi.id)");
             $st->execute([$id]);
             header('Location: wip.php?room=history&from=' . rawurlencode($historyFrom) . '&to=' . rawurlencode($historyTo) . '&deleted=1');
             exit;
@@ -660,9 +622,9 @@ try {
         $exportWhere = implode(' AND ', $exportConditions);
         $exportQuery = $pdo->prepare("
             SELECT id, detected_at, produk, qty, sumber, status
-            FROM wip_transaksi
+            FROM $movementSource
             WHERE $exportWhere
-            ORDER BY detected_at DESC, id DESC
+            ORDER BY detected_at DESC, id DESC, movement DESC
         ");
         $exportQuery->execute($exportParams);
 
@@ -716,10 +678,10 @@ try {
     $historyWhere = implode(' AND ', $historyConditions);
 
     $st = $pdo->prepare("
-        SELECT id, produk, qty, pic, status, sumber, detected_at
-        FROM wip_transaksi
+        SELECT id, produk, qty, pic, status, sumber, detected_at, movement
+        FROM $movementSource
         WHERE $historyWhere
-        ORDER BY detected_at DESC, id DESC
+        ORDER BY detected_at DESC, id DESC, movement DESC
         LIMIT 500
     ");
     $st->execute($historyParams);
@@ -729,7 +691,7 @@ try {
         SELECT COALESCE(SUM(qty), 0) qty,
                COUNT(*) transactions,
                COUNT(DISTINCT produk) products
-        FROM wip_transaksi
+        FROM $wipSource
         WHERE $historyWhere
     ");
     $st->execute($historyParams);
@@ -739,7 +701,7 @@ try {
         SELECT DATE(detected_at) AS day,
                SUM(qty) AS qty,
                COUNT(*) AS transactions
-        FROM wip_transaksi
+        FROM $wipSource
         WHERE $historyWhere
         GROUP BY DATE(detected_at)
         ORDER BY day ASC
@@ -754,7 +716,7 @@ try {
                COUNT(DISTINCT produk) products,
                COUNT(DISTINCT produk) active_items,
                SUM(CASE WHEN status='SIAP TRANSFER' THEN qty ELSE 0 END) ready_qty
-        FROM wip_transaksi WHERE $w
+        FROM $wipSource WHERE $w
     ");
     $st->execute($params);
     $sum = $st->fetch();
@@ -762,35 +724,17 @@ try {
     // Produk chart
     $st = $pdo->prepare("
         SELECT produk AS jam, SUM(qty) AS qty
-        FROM wip_transaksi WHERE $w
+        FROM $wipSource WHERE $w
         GROUP BY produk ORDER BY qty DESC, produk LIMIT 12
     ");
     $st->execute($params);
     $hours = $st->fetchAll();
 
-    // Produk stock bars
-    $st = $pdo->prepare("
-        SELECT produk, SUM(qty) qty, COUNT(*) transactions
-        FROM wip_transaksi WHERE $w
-        GROUP BY produk ORDER BY qty DESC, produk
-    ");
-    $st->execute($params);
-    $productTotals = array_fill_keys($products, 0);
-    foreach ($st->fetchAll() as $item) {
-        if (array_key_exists($item['produk'], $productTotals)) {
-            $productTotals[$item['produk']] = (int) $item['qty'];
-        }
-    }
-    // Render all 23 products, including products with no transactions.
-    $tops = [];
-    foreach ($products as $name) {
-        $tops[] = [
-            'produk' => $name,
-            'qty' => $productTotals[$name],
-        ];
-    }
-
-
+    // Stok aktual semua tanggal, tidak dipengaruhi filter chart atau History.
+    $stockTotals = WipCatalog::stock($pdo);
+    $sum['ready_qty'] = array_sum(array_column($stockTotals,'qty'));
+    $tops = wipStockRows($products, $stockTotals);
+    $productTotals = array_column($tops, 'qty', 'produk');
 
 } catch (Throwable $e) {
     if (($_GET['export'] ?? '') === 'csv') {
@@ -801,11 +745,11 @@ try {
         exit;
     }
 
-    $error = $e instanceof RuntimeException
+    $error = $e instanceof RuntimeException && !($e instanceof PDOException)
         ? $e->getMessage()
         : 'Database is not connected. Ensure MySQL is running, the panasonic database exists, and the connection settings are correct.';
 
-    if (!($e instanceof RuntimeException)) {
+    if ($e instanceof PDOException || !($e instanceof RuntimeException)) {
         error_log('WIP room: ' . $e->getMessage());
     }
 }
@@ -2546,10 +2490,7 @@ body {
 </div>
 </header>
 <main class="container">
-<section class="hero" id="wip-hero" role="button" tabindex="0"
-  aria-label="Click to return to the WIP dashboard or open the main Panasonic dashboard"
-  onclick="handleWipHeroClick()"
-  onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();handleWipHeroClick();}">
+<section class="hero" id="wip-hero">
 <div class="hero-copy-kompresi">
     <div class="eyebrow" id="wip-hero-eyebrow">MANUFACTURING / PRODUCTION</div>
     <h1 id="wip-hero-title">WIP</h1>
@@ -2572,20 +2513,20 @@ body {
 <?php endif;?>
 <?php if ($error !== ''): ?>
 <div class="wip-db-warning" role="status">
-  <strong>Database connection unavailable.</strong> The full product list is shown with zero values until the database is available.
+  <strong>Database connection unavailable.</strong> Check the WIP database configuration and PHP error log.
 </div>
 <?php endif; ?>
 <div class="wip-view" id="wip-dashboard-view" hidden>
 <section class="stats stats-two">
 <div class="stat">
-<div class="stat-label">Ready to Transfer</div>
+<div class="stat-label">Current WIP (PCS)</div>
 <div class="stat-value">
 <?=wn($sum['ready_qty']??0)?>
 </div>
 
 </div>
 <div class="stat">
-<div class="stat-label">Transactions</div>
+<div class="stat-label">Incoming transactions</div>
 <div class="stat-value">
 <?=wn($sum['transactions']??0)?>
 </div>
@@ -2607,7 +2548,7 @@ body {
           <span class="product-search-label">Product</span>
           <select id="wip-product-search" name="product" aria-label="Select product">
             <option value="">All Products</option>
-            <?php foreach($products as $productOption): ?>
+            <?php foreach($historyProducts as $productOption): ?>
               <option value="<?=wh($productOption)?>" <?=$product===$productOption?'selected':''?>><?=wh($productOption)?></option>
             <?php endforeach; ?>
           </select>
@@ -2665,10 +2606,21 @@ body {
 <div class="stock-search-wrap stock-search-enhanced">
   <span class="stock-search-icon" aria-hidden="true">⌕</span>
   <div class="stock-search-field"><label for="stock-product-search">Search Products</label><input type="search" id="stock-product-search" placeholder="Product name or code..." autocomplete="off" aria-label="Search products in stock bars"></div>
-  <span class="stock-search-count" id="stock-search-count">23 products</span>
+  <span class="stock-search-count" id="stock-search-count"><?=count($tops)?> products</span>
 </div>
-<div class="stock-key" aria-hidden="true"><span><i class="min"></i> Minimum</span><span><i class="max"></i> Maximum</span><span>Safety stock limits from the planning tab</span></div>
-<div class="stock-bars" aria-label="WIP product output">
+<div id="wip-master-empty" class="hint" <?=$products ? 'hidden' : ''?>>Waiting for WIP master data. Enable dashboard sync in the WIP application.</div>
+<div class="stock-key" aria-hidden="true"><span><i class="min"></i> Minimum</span><span><i class="max"></i> Maximum</span><span>Current stock across all dates · PCS</span></div>
+<template id="wip-stock-template">
+  <div class="stock-item">
+    <span class="stock-product-label">
+      <span class="wip-status-dot"></span>
+      <strong class="stock-name"></strong>
+    </span>
+    <span class="stock-track"><span class="stock-fill"></span></span>
+    <span class="stock-quantity">0 <small>PCS</small></span>
+  </div>
+</template>
+<div class="stock-bars" aria-label="Current WIP stock">
 <?php
 $stockMax = 6000;
 foreach ($tops as $item) {
@@ -2687,8 +2639,8 @@ foreach ($tops as $item):
     <span class="wip-status-dot <?=wh($stockColor)?>" aria-label="<?=wh($stockLabel)?>"></span>
     <strong class="stock-name"><?=wh($stockProduk)?></strong>
   </span>
-  <span class="stock-track"><span class="stock-fill <?=wh($stockColor)?>" style="width:<?=$stockWidth?>%"></span><?= wipStockMarksHtml($stockPlan, $stockMax) ?></span>
-  <span class="stock-quantity"><?=wn($stockQty)?> <small>units</small></span>
+  <span class="stock-track"><span class="stock-fill <?=wh($stockColor)?>" style="width:<?=$stockWidth?>%;min-width:<?=$stockQty > 0 ? 2 : 0?>px"></span><?= wipStockMarksHtml($stockPlan, $stockMax) ?></span>
+  <span class="stock-quantity"><?=wn($stockQty)?> <small>PCS</small></span>
 </div>
 <?php endforeach;?>
 
@@ -2735,6 +2687,14 @@ foreach ($tops as $item):
     </form>
   <?php endforeach; ?>
 
+  <template id="wip-planning-form-template">
+    <form method="post">
+      <input type="hidden" name="csrf_token" value="<?=wh($csrf)?>">
+      <input type="hidden" name="action" value="save_planning">
+      <input type="hidden" name="produk">
+      <input type="hidden" name="date" value="<?=wh($date)?>">
+    </form>
+  </template>
   <div class="wip-planning-table-wrap">
     <table class="wip-planning-table">
       <thead>
@@ -2783,14 +2743,14 @@ foreach ($tops as $item):
 </div>
 
 <div class="history-summary-grid">
-  <div class="history-summary-card"><span class="summary-icon">▤</span><span class="summary-label">Transactions</span><strong><?=wn($historySum['transactions']??0)?></strong><small>Transactions</small></div>
-  <div class="history-summary-card"><span class="summary-icon">▦</span><span class="summary-label">Total Unit</span><strong><?=wn($historySum['qty']??0)?></strong><small>Units</small></div>
-  <div class="history-summary-card"><span class="summary-icon">▧</span><span class="summary-label">Products</span><strong><?=wn($historySum['products']??0)?></strong><small>Product types</small></div>
+  <div class="history-summary-card"><span class="summary-icon">▤</span><span class="summary-label">Incoming transactions</span><strong><?=wn($historySum['transactions']??0)?></strong><small>Transactions</small></div>
+  <div class="history-summary-card"><span class="summary-icon">▦</span><span class="summary-label">Incoming PCS</span><strong><?=wn($historySum['qty']??0)?></strong><small>Units</small></div>
+  <div class="history-summary-card"><span class="summary-icon">▧</span><span class="summary-label">Incoming products</span><strong><?=wn($historySum['products']??0)?></strong><small>Product types</small></div>
 </div>
 
 <section class="panel history-chart-panel">
   <div class="panel-head">
-    <div><h2>History Trend Chart</h2><p><?=wh($historyFrom)?> — <?=wh($historyTo)?></p></div>
+    <div><h2>Incoming Trend</h2><p><?=wh($historyFrom)?> — <?=wh($historyTo)?></p></div>
   </div>
   <div class="panel-body">
     <?= wipTrendChartHtml($historyChart, 'day', 'qty', 'Daily WIP quantity history', false, true) ?>
@@ -2798,6 +2758,7 @@ foreach ($tops as $item):
 </section>
 
 <div class="panel-body history-filter-body">
+  <h3>Stock movements</h3>
   <form method="get" action="wip.php" class="toolbar">
     <input type="hidden" name="room" value="history">
     <input type="hidden" name="from" value="<?=wh($historyFrom)?>">
@@ -2805,7 +2766,7 @@ foreach ($tops as $item):
     <label class="field">Product
       <select name="product">
         <option value="">All Products</option>
-        <?php foreach($products as $p):?>
+        <?php foreach($historyProducts as $p):?>
           <option value="<?=wh($p)?>" <?=$product===$p?'selected':''?>><?=wh($p)?></option>
         <?php endforeach;?>
       </select>
@@ -2818,6 +2779,12 @@ foreach ($tops as $item):
   </form>
 </div>
 
+<template id="wip-delete-manual"><form method="post" class="deleteForm">
+  <input type="hidden" name="csrf_token" value="<?=wh($csrf)?>">
+  <input type="hidden" name="action" value="delete">
+  <input type="hidden" name="id"><input type="hidden" name="date" value="<?=wh($date)?>">
+  <button class="btn danger" type="submit">Delete</button>
+</form></template>
 <div class="table-scroll">
 <table>
 <thead>
@@ -2829,10 +2796,11 @@ foreach ($tops as $item):
   <td>#<?=wh($r['id'])?></td>
   <td><?=wh($r['detected_at'])?></td>
   <td><a class="product-link" href="<?=wh('wip.php?'.http_build_query(['room'=>'history','from'=>$historyFrom,'to'=>$historyTo,'product'=>$r['produk'],'q'=>$q]))?>"><?=wh($r['produk'])?></a></td>
-  <td><strong><?=wn($r['qty'])?> units</strong></td>
+  <td><strong><?=wn($r['qty'])?> PCS</strong></td>
   <td><?=wh($r['sumber'])?></td>
   <td><span class="badge"><?=wh($r['status'])?></span></td>
   <td>
+    <?php if ((int)$r['movement'] === 0 && $r['pic'] !== 'RFID WIP'): ?>
     <form method="post" class="deleteForm">
       <input type="hidden" name="csrf_token" value="<?=wh($csrf)?>">
       <input type="hidden" name="action" value="delete">
@@ -2840,12 +2808,13 @@ foreach ($tops as $item):
       <input type="hidden" name="date" value="<?=wh($date)?>">
       <button class="btn danger" type="submit">Delete</button>
     </form>
+    <?php else: ?>—<?php endif; ?>
   </td>
 </tr>
 <?php endforeach;?>
 </tbody>
 </table>
-<?php if(!$rows):?><div class="empty">No data matches the selected filters.</div><?php endif;?>
+<div id="wip-history-empty" class="empty" <?=$rows?'hidden':''?>>No data matches the selected filters.</div>
 </div>
 </section>
 <script>
@@ -2855,8 +2824,6 @@ foreach ($tops as $item):
     const isDashboard = dashboardButton && dashboardButton.classList.contains('is-active');
     if (dashboardButton && !isDashboard) {
       dashboardButton.click();
-    } else {
-      window.location.href = 'index.php';
     }
   };
   const buttons = Array.from(document.querySelectorAll('[data-wip-view]'));
@@ -2893,7 +2860,7 @@ foreach ($tops as $item):
       const viewName = button.dataset.wipView;
       showView(viewName);
       const nextUrl = new URL(window.location.href);
-      if (viewName === 'planning' || viewName === 'history') {
+      if (viewName === 'planning' || viewName === 'history' || viewName === 'bar-stok') {
         nextUrl.searchParams.set('room', viewName);
       } else {
         nextUrl.searchParams.delete('room');
@@ -2902,12 +2869,12 @@ foreach ($tops as $item):
     });
   });
   const requestedRoom = new URLSearchParams(window.location.search).get('room');
-  showView(requestedRoom === 'planning' ? 'planning' : (requestedRoom === 'history' ? 'history' : 'dashboard'));
+  showView(['planning','history','bar-stok'].indexOf(requestedRoom) !== -1 ? requestedRoom : 'dashboard');
 
   const search = document.getElementById('stock-product-search');
   const count = document.getElementById('stock-search-count');
-  const items = Array.from(document.querySelectorAll('#bar-stok .stock-item'));
   function filterStock(){
+    const items = document.querySelectorAll('#bar-stok .stock-item');
     const q = (search && search.value || '').trim().toLocaleLowerCase('id-ID');
     let visible = 0;
     items.forEach(function(item){
@@ -2925,6 +2892,7 @@ foreach ($tops as $item):
       document.querySelector('#bar-stok .stock-bars').appendChild(message);
     }
   }
+  document.addEventListener('wip:stock-updated', filterStock);
   if(search) search.addEventListener('input',filterStock);
   filterStock();
 
@@ -2964,7 +2932,7 @@ foreach ($tops as $item):
 <script>
 /*
  * PANASONIC · PRODUCTION INTELLIGENCE
- * WIP live updater — polling wip_live.php, render ulang grafik SVG & angka.
+ * WIP live updater — polling wip.php?api=live, render ulang grafik SVG & angka.
  * Tidak mengubah form, input Safety Stock, atau tampilan lain di wip.php.
  */
 (function () {
@@ -2984,6 +2952,8 @@ foreach ($tops as $item):
     var from = params.get('from') || date;
     var to = params.get('to') || date;
     u.set('api', 'live');
+    var historyView = document.getElementById('history');
+    if (historyView && !historyView.hidden) u.set('movements','1');
     u.set('date', date);
     u.set('from', from);
     u.set('to', to);
@@ -3082,7 +3052,7 @@ foreach ($tops as $item):
       materialNames.sort(function (a, b) { return a.localeCompare(b); });
       var palette = ['#2a78d6','#eb6834','#1baf7a','#eda100','#e87ba4','#008300','#6250d6','#e34948',
         '#0891b2','#64748b','#65a30d','#c2410c','#4f46e5','#be185d','#0f766e','#9333ea'];
-      var colors = {};
+      var colors = Object.create(null);
       materialNames.forEach(function (name, i) { colors[name] = palette[i % palette.length]; });
       var maxV = 0, total = 0, peakI = 0;
       points.forEach(function (p, i) { total += Number(p.qty || 0); if (Number(p.qty || 0) > maxV) { maxV = Number(p.qty || 0); peakI = i; } });
@@ -3362,6 +3332,102 @@ foreach ($tops as $item):
     return 'TARGET REACHED';
   }
 
+  // Tambah tipe baru tanpa reload dan tanpa mengubah input planning yang sedang diedit.
+  var nextPlanId = 0;
+  function syncCatalog(names, planning) {
+    if (!Array.isArray(names)) return;
+    var waiting = document.getElementById('wip-master-empty');
+    if (waiting) waiting.hidden = names.length > 0;
+    document.querySelectorAll('select[name="product"]').forEach(function (select) {
+      var existing = new Set(Array.from(select.options, function (o) { return o.value; }));
+      names.forEach(function (name) {
+        if (!existing.has(name)) select.add(new Option(name, name));
+      });
+    });
+    var body = document.querySelector('.wip-planning-table tbody');
+    var template = document.getElementById('wip-planning-form-template');
+    if (!body || !template) return;
+    var active = new Set(names), present = new Set();
+    body.querySelectorAll('tr').forEach(function (row) {
+      var name = row.querySelector('td strong').textContent;
+      if (active.has(name)) { present.add(name); return; }
+      var form = row.querySelector('button').form;
+      if (form) form.remove();
+      row.remove();
+    });
+    names.forEach(function (name) {
+      if (present.has(name)) return;
+      var limits = Object.prototype.hasOwnProperty.call(planning, name)
+        ? planning[name] : { minimum: 3000, high: 6000 };
+      var form = template.content.firstElementChild.cloneNode(true);
+      form.id = 'wip-live-plan-' + (++nextPlanId);
+      form.elements.namedItem('produk').value = name;
+      template.parentNode.insertBefore(form, template);
+      var row = body.insertRow();
+      var label = document.createElement('strong');
+      label.textContent = name;
+      row.insertCell().appendChild(label);
+      row.insertCell().className = 'wip-planning-qty';
+      ['minimum','high'].forEach(function (key) {
+        var input = document.createElement('input');
+        input.type = 'number'; input.name = key; input.required = true;
+        input.min = key === 'minimum' ? 0 : 1;
+        input.max = 100000000; input.step = 1; input.value = limits[key];
+        input.setAttribute('form', form.id);
+        input.setAttribute('aria-label', (key === 'minimum' ? 'Minimum ' : 'Maximum ') + name);
+        row.insertCell().appendChild(input);
+      });
+      var badge = document.createElement('span');
+      badge.className = 'wip-planning-status';
+      row.insertCell().appendChild(badge);
+      var button = document.createElement('button');
+      button.type = 'submit'; button.className = 'btn'; button.textContent = 'Save';
+      button.setAttribute('form', form.id);
+      row.insertCell().appendChild(button);
+    });
+  }
+
+  function displayMovements(entries) {
+    if (!Array.isArray(entries)) return;
+    var body = document.querySelector('#history .table-scroll tbody');
+    var empty = document.getElementById('wip-history-empty');
+    var template = document.getElementById('wip-delete-manual');
+    if (!body || !template) return;
+    var signature = JSON.stringify(entries);
+    if (body._movementSig === signature) return;
+    var fragment = document.createDocumentFragment();
+    entries.forEach(function (e) {
+      var row = document.createElement('tr');
+      row.insertCell().textContent = '#' + e.id;
+      row.insertCell().textContent = e.detected_at;
+      var link = document.createElement('a');
+      link.className = 'product-link';
+      link.textContent = e.produk;
+      var url = new URL(window.location.href);
+      url.searchParams.set('room','history');
+      url.searchParams.set('product',e.produk);
+      link.href = url.href;
+      row.insertCell().appendChild(link);
+      var qty = document.createElement('strong');
+      qty.textContent = fmt(Number(e.qty)) + ' PCS';
+      row.insertCell().appendChild(qty);
+      row.insertCell().textContent = e.sumber;
+      var tag = document.createElement('span');
+      tag.className = 'badge'; tag.textContent = e.status;
+      row.insertCell().appendChild(tag);
+      var action = row.insertCell();
+      if (Number(e.movement) === 0 && e.pic !== 'RFID WIP') {
+        var form = template.content.firstElementChild.cloneNode(true);
+        form.elements.namedItem('id').value = e.id;
+        action.appendChild(form);
+      } else action.textContent = '—';
+      fragment.appendChild(row);
+    });
+    body.replaceChildren(fragment);
+    if (empty) empty.hidden = entries.length !== 0;
+    body._movementSig = signature;
+  }
+
   /* ---------- update DOM ---------- */
   function setText(node, text) { if (node && node.textContent !== text) node.textContent = text; }
 
@@ -3380,6 +3446,7 @@ foreach ($tops as $item):
     var h2 = document.querySelector('#wip-chart-panel .wip-chart-heading h2');
     setText(h2, 'Hourly Quantity Trend · ' + data.date);
 
+    displayMovements(data.movements);
     // History summary + chart
     var cards = document.querySelectorAll('.history-summary-card strong');
     if (cards[0]) setText(cards[0], fmt(data.history.summary.transactions));
@@ -3389,19 +3456,33 @@ foreach ($tops as $item):
     var histSub = document.querySelector('.history-chart-panel .panel-head p');
     setText(histSub, data.from + ' — ' + data.to + (data.history.mode === 'hour' ? ' · per hour' : ' · per day'));
 
-    // Stock bars
-    var items = Array.prototype.slice.call(document.querySelectorAll('#bar-stok .stock-item'));
-    var maxQty = 6000;
-    items.forEach(function (item) {
-      var name = item.querySelector('.stock-name');
-      var q = data.products[name ? name.textContent : ''] || 0;
-      if (q > maxQty) maxQty = q;
+    // Gunakan baris hasil penggabungan yang sama dengan render PHP awal.
+    var root = document.querySelector('#bar-stok .stock-bars');
+    var template = document.getElementById('wip-stock-template');
+    var rows = data.stock_rows;
+    if (!root || !template || !Array.isArray(rows)) return;
+    var current = new Map();
+    root.querySelectorAll('.stock-item').forEach(function (item) {
+      current.set(item.querySelector('.stock-name').textContent, item);
     });
-    items.forEach(function (item) {
-      var nameNode = item.querySelector('.stock-name');
-      var name = nameNode ? nameNode.textContent : '';
-      var q = data.products[name] || 0;
-      var plan = data.planning[name] || { minimum: 3000, high: 6000 };
+    var maxQty = 6000;
+    var quantities = new Map();
+    rows.forEach(function (row) {
+      quantities.set(row.produk, row.qty);
+      maxQty = Math.max(maxQty, row.qty);
+    });
+    rows.forEach(function (row, index) {
+      var name = row.produk;
+      var item = current.get(name);
+      if (!item) {
+        item = template.content.firstElementChild.cloneNode(true);
+        item.querySelector('.stock-name').textContent = name;
+      }
+      current.delete(name);
+      if (root.children[index] !== item) root.insertBefore(item, root.children[index] || null);
+      var q = row.qty;
+      var plan = Object.prototype.hasOwnProperty.call(data.planning, name)
+        ? data.planning[name] : { minimum: 3000, high: 6000 };
       var color = planColor(q, plan.minimum, plan.high);
       var label = planLabel(q, plan.minimum, plan.high);
 
@@ -3409,6 +3490,7 @@ foreach ($tops as $item):
       if (fill) {
         fill.className = 'stock-fill ' + color;
         fill.style.width = Math.min(100, q / maxQty * 100) + '%';
+        fill.style.minWidth = q > 0 ? '2px' : '0px';
       }
       setStockMarks(item.querySelector('.stock-track'), plan, maxQty);
       var dot = item.querySelector('.wip-status-dot');
@@ -3418,12 +3500,22 @@ foreach ($tops as $item):
       item.title = name + ' · ' + fmt(q) + ' units · ' + label + ' · min ' + fmt(plan.minimum) + ' · max ' + fmt(plan.high);
     });
 
+    current.forEach(function (item) { item.remove(); });
+    document.dispatchEvent(new Event('wip:stock-updated'));
+
+    syncCatalog(data.active_products, data.planning);
+    if (data.selected_product && params.get('product') && data.selected_product !== params.get('product')) {
+      document.querySelectorAll('select[name="product"], input[type="hidden"][name="product"]').forEach(function (input) {
+        if (input.value === params.get('product')) input.value = data.selected_product;
+      });
+      params.set('product', data.selected_product);
+    }
     // Planning table (hanya kolom quantity + status; input tidak disentuh)
     document.querySelectorAll('.wip-planning-table tbody tr').forEach(function (row) {
       var strong = row.querySelector('td strong');
       if (!strong) return;
       var name = strong.textContent;
-      var q = data.products[name] || 0;
+      var q = quantities.get(name) || 0;
       var inputs = row.querySelectorAll('input[type=number]');
       var min = inputs[0] ? parseInt(inputs[0].value, 10) : 3000;
       var max = inputs[1] ? parseInt(inputs[1].value, 10) : 6000;
