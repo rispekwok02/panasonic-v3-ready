@@ -1,4 +1,7 @@
 <?php
+// Dimuat oleh transfer.php (action=active). Jangan deklarasikan reply() di sini,
+// fungsi itu sudah ada di transfer.php. Variabel $db, $config, $tz juga berasal dari sana.
+
 $expectedKey = (string)($config['api_key'] ?? '');
 $providedKey = (string)($_SERVER['HTTP_X_API_KEY'] ?? '');
 if ($expectedKey === '' || $providedKey === '' || !hash_equals($expectedKey, $providedKey)) {
