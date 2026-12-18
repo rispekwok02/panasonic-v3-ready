@@ -207,7 +207,7 @@ if ($action === 'ingest' || $action === 'stock') {
     reply(405, ['success'=>false,'message'=>'Only GET is supported for dashboard reads.']);
 }
 
-if (!in_array($action, ['summary','live','materials','range','history','ingest','stock'], true)) {
+if (!in_array($action, ['summary','live','materials','range','history','ingest','stock','active'], true)) {
     reply(404, ['success'=>false,'message'=>'Action not available.']);
 }
 
@@ -292,7 +292,15 @@ try {
         ]);
     }
 
-    if ($action === 'stock') {
+    if ($action === 'active') {
+        $expectedKey = (string)($config['api_key'] ?? '');
+        $providedKey = (string)($_SERVER['HTTP_X_API_KEY'] ?? '');
+        if ($expectedKey === '' || $providedKey === '' || !hash_equals($expectedKey, $providedKey)) {
+            reply(401, ['success'=>false,'message'=>'API key is invalid.']);
+        }
+    }
+
+    if ($action === 'stock' || $action === 'active') {
         define('WIP_CATALOG_ONLY', true);
         require_once __DIR__ . '/api/ingest_wip.php';
         $wipHost = (string)cfg('db_host','127.0.0.1');
@@ -301,6 +309,28 @@ try {
             reply(503, ['success'=>false,'message'=>'Samakan host, port dan database Transfer dengan WIP.']);
         }
         WipCatalog::schema($db);
+        if ($action === 'active') {
+            $sql = "SELECT r.event_uid, r.epc, t.produk, t.qty, DATE(t.detected_at) AS entry_date, r.recorded_at
+                    FROM wip_rfid_events r JOIN wip_transaksi t ON t.id=r.transaksi_id
+                    WHERE r.kind='REGISTER' AND t.pic='RFID WIP' AND t.status='SIAP TRANSFER'
+                      AND t.qty>0 AND r.epc<>''
+                      AND NOT EXISTS (SELECT 1 FROM wip_transfer_log x WHERE x.active_id=t.id)
+                      AND NOT EXISTS (SELECT 1 FROM wip_rfid_events u WHERE u.transaksi_id=t.id AND u.kind='UNDO')
+                    ORDER BY r.recorded_at DESC, t.id DESC";
+            $items = [];
+            $seenEpc = [];
+            foreach ($db->query($sql) as $row) {
+                $epc = strtoupper(trim((string)$row['epc']));
+                if (isset($seenEpc[$epc])) continue;
+                $seenEpc[$epc] = true;
+                $items[] = [
+                    'register_id'=>strtolower((string)$row['event_uid']),
+                    'epc'=>$epc, 'item_type'=>(string)$row['produk'], 'qty'=>(int)$row['qty'],
+                    'entry_date'=>(string)$row['entry_date'], 'registered_at'=>(string)$row['recorded_at']
+                ];
+            }
+            reply(200, ['success'=>true, 'items'=>$items]);
+        }
         $lock = $db->prepare("SELECT t.id, t.produk, t.qty, t.status FROM wip_rfid_events r
              JOIN wip_transaksi t ON t.id=r.transaksi_id
              WHERE r.event_uid=? AND r.kind='REGISTER' AND r.epc=? AND t.pic='RFID WIP' FOR UPDATE");
@@ -2784,3 +2814,4 @@ setInterval(loadLive,REFRESH_MS);
 })();
 </script>
 </body></html>
+
